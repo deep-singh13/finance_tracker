@@ -1,6 +1,6 @@
 # sync-gmail
 
-Fetch HDFC Bank and SBI Card transaction emails from Gmail and push them to the finance tracker's staging area for review.
+Fetch HDFC Bank and SBI Card transaction emails (all SBI credit cards: SimplySAVE and Eternal) from Gmail and push them to the finance tracker's staging area for review.
 
 ## Steps
 
@@ -28,10 +28,11 @@ from:alerts@hdfcbank.bank.in (debited OR "UPI txn") $AFTER_CLAUSE
 from:alerts@hdfcbank.bank.in "ATM withdrawal" $AFTER_CLAUSE
 ```
 
-**Query C — SBI Card transactions:**
+**Query C — SBI Card transactions (every SBI credit card):**
 ```
-from:onlinesbicard@sbicard.com "spent on your SBI Credit Card" $AFTER_CLAUSE
+from:onlinesbicard@sbicard.com ("spent on your SBI Credit Card" OR subject:"Transaction Alert from SBI Card") $AFTER_CLAUSE
 ```
+The subject clause is there so a transaction alert worded differently (for example a UPI payment on the RuPay version of the Eternal SBI Card) is still fetched and then handled by the Type 1 rules below, instead of never being seen.
 
 Run all three. Deduplicate by thread ID. Call `get_thread` on every unique thread (both banks bundle alerts into mega-threads; `search_threads` silently truncates them). Fetch up to 50 threads per query.
 
@@ -42,6 +43,8 @@ Determine the message type first, then extract fields.
 ---
 
 #### Type 1 — SBI Card transaction (`from:onlinesbicard@sbicard.com`)
+
+The user has more than one SBI credit card (SimplySAVE, and the Eternal SBI Card added in Nov 2026). Every card's alerts come from this same address in the same format; only the `ending NNNN` digits differ, and those digits are what route each transaction to the right card. Never guess which card an alert belongs to and never hard-code a card's digits in this file: the app's Cards tab is the source of truth, and the server matches `cardLast4` against it.
 
 Body looks like:
 ```
@@ -59,8 +62,10 @@ Trxn. not done by you? Report at https://sbicard.com/Dispute
 - **Category** — same keyword rules as below.
 - **externalId** — message `id`.
 
+**Alert in an unfamiliar format:** if a message from this sender is clearly a transaction (an amount and `ending (\d{4})` are both present) but doesn't fit the `spent on ... at ... on DD/MM/YY` pattern, for example a UPI payment on the Eternal card's RuPay version, stage it anyway when you can read the amount, the card digits and a merchant or payee name (date from the body if present, else the message `date`). If you can't read all three, skip it and list it under a **Needs a look** line in the report (date, amount if visible, card ending) so a new format gets noticed instead of silently dropped.
+
 **Skip an SBI message if:**
-- It says `credited to your SBI Credit Card` (refund/reversal) rather than `spent on`
+- It says `credited to your SBI Credit Card` (refund/reversal, or Eternal SBI Card cashback credited to the statement) rather than `spent on`
 - Subject or body is about a **payment received** on the card (`Payment of Rs.X received`, `payment towards your SBI Card`) — bill payments are tracked in the app by marking a statement paid, not as transactions
 - It's a statement-generated notice, reward-points update, EMI-conversion offer, or OTP
 
@@ -188,7 +193,7 @@ X-Sync-Key: $SYNC_API_KEY   ← only if SYNC_API_KEY is set
 }
 ```
 
-`cardLast4` is optional and must be exactly 4 digits when present. At commit time the server looks it up against the `cards` table and links the expense to that card. If no card with those digits exists yet, the transaction still imports — just unlinked — so add the card in the app's **Cards** tab first for it to be routed.
+`cardLast4` is optional and must be exactly 4 digits when present. At commit time the server looks it up against the `cards` table and links the expense to that card. If no card with those digits exists yet, the transaction still imports — just unlinked — so add the card in the app's **Cards** tab first for it to be routed. When the report shows an SBI card ending that isn't in the Cards tab, call that out so the user can add it.
 
 `subcategory` is optional too — omit it entirely rather than guessing when no keyword rule confidently applies (see the third example above, an Amazon purchase with no confident subcategory match).
 
@@ -199,10 +204,11 @@ The response includes a `mobile` field reporting whether Render's server-to-serv
 Print a summary like:
 ```
 ✅ Gmail sync staged for review
-   Fetched : 42 emails  (HDFC 30, SBI Card 12)
+   Fetched : 42 emails  (HDFC 30, SBI Card 12: ending 4321 ×8, ending 8765 ×4)
    Staged  : 12 new transactions
    Mobile  : forwarded (12 staged) — or: forward failed: <error>
    Skipped : 30 (already in DB, duplicates, or card bill payments)
+   Needs a look : 0 SBI alerts in an unfamiliar format (list date / amount / card ending for each)
 
 Open the finance tracker and click "Sync Gmail" to review and approve.
 ```
